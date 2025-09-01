@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="zh">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>页面B - ZIP处理服务</title>
+    <script src="https://unpkg.com/@zip.js/zip.js/dist/zip.min.js"></script>
+  </head>
+  <body>
+    <div class="card">
+      <div class="card-title">页面B - 智能ZIP处理服务</div>
+      <div class="card-description">
+        基于zip.js HttpRangeReader的真正智能范围请求
+      </div>
+      <div>
+        <span id="connection-status" class="status-waiting">● 等待连接</span>
+        <span style="margin-left: 16px; color: #6b7280">状态: </span>
+        <span id="server-status">待机</span>
+      </div>
+      <div style="margin-top: 16px; font-size: 12px; color: #6b7280">
+        <div>
+          ZIP文件地址:
+          <span id="zip-url">http://localhost:3001/files/test.zip</span>
+        </div>
+        <div>
+          处理方式:
+          <span style="color: #059669">HttpRangeReader (智能范围请求)</span>
+        </div>
+        <div>zip.js版本: <span id="zipjs-version">已加载</span></div>
+        <div>OPFS支持: <span id="opfs-support">检查中...</span></div>
+        <div>
+          网络请求:
+          <span id="network-info" style="color: #f59e0b">监听中...</span>
+        </div>
+        <button id="clearOpfs">清空OPFS</button>
+      </div>
+    </div>
+
+    <script type="module">
+      let isConnected = false
+      let status = '待机'
+      let zipReader = null
+
+      // ZIP文件配置
+      const zipUrl = 'http://localhost:3001/test.zip'
+
+      // 更新显示
+      const updateDisplay = () => {
+        document.getElementById('connection-status').textContent = isConnected
+          ? '✓ 已连接A页面'
+          : '● 等待连接'
+        document.getElementById('connection-status').className = isConnected
+          ? 'status-connected'
+          : 'status-waiting'
+        document.getElementById('server-status').textContent = status
+      }
+
+      // 网络请求监控
+      let networkRequestCount = 0
+      let totalBytesRequested = 0
+
+      // 监控fetch请求（HttpRangeReader会使用fetch）
+      const originalFetch = window.fetch
+      window.fetch = async (...args) => {
+        const [resource, options] = args
+
+        // 检查是否是我们的ZIP文件请求
+        if (typeof resource === 'string' && resource.includes('sample.zip')) {
+          networkRequestCount++
+
+          // 检查是否是范围请求
+          const headers = options?.headers || {}
+          const rangeHeader = headers.Range || headers.range
+
+          if (rangeHeader) {
+            // 解析范围
+            const match = rangeHeader.match(/bytes=(\d+)-(\d*)/)
+            if (match) {
+              const start = parseInt(match[1])
+              const end = match[2] ? parseInt(match[2]) : 'end'
+              const size = end === 'end' ? '未知' : end - start + 1
+              totalBytesRequested += size === '未知' ? 0 : size
+
+              document.getElementById(
+                'network-info'
+              ).innerHTML = `请求 #${networkRequestCount}: 范围 ${start}-${end} (${size} 字节)`
+            }
+          } else {
+            document.getElementById(
+              'network-info'
+            ).innerHTML = `请求 #${networkRequestCount}: 完整文件请求`
+          }
+        }
+
+        return originalFetch(...args)
+      }
+
+      // 检查功能支持
+      const checkSupport = () => {
+        // 检查OPFS支持
+        const opfsSupported =
+          navigator.storage && 'getDirectory' in navigator.storage
+        document.getElementById('opfs-support').textContent = opfsSupported
+          ? '✓'
+          : '✗'
+
+        // 检查zip.js
+        if (typeof zip !== 'undefined') {
+          document.getElementById('zipjs-version').textContent = '✓ 已加载'
+          // 配置zip.js
+          zip.configure({
+            useWebWorkers: false, // 在iframe中禁用Web Workers以避免问题
+          })
+        } else {
+          document.getElementById('zipjs-version').textContent = '✗ 加载失败'
+        }
+      }
+
+      // 发送消息到A页面
+      const sendMessageToA = (type, data) => {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type, data }, 'http://localhost:3000')
+        }
+      }
+
+      // 初始化ZIP Reader (使用HttpRangeReader实现智能范围请求)
+      const initZipReader = async () => {
+        try {
+          if (zipReader) {
+            await zipReader.close()
+          }
+          // 使用HttpRangeReader，只下载需要的部分，真正的智能范围请求
+          zipReader = new zip.ZipReader(new zip.HttpRangeReader(zipUrl))
+          return true
+        } catch (error) {
+          console.error('初始化ZIP Reader失败:', error)
+          return false
+        }
+      }
+
+      // 获取ZIP中央目录
+      const handleGetCentralDirectory = async () => {
+        status = '获取中央目录...'
+        updateDisplay()
+
+        try {
+          const success = await initZipReader()
+          if (!success) {
+            throw new Error('无法初始化ZIP Reader')
+          }
+
+          // 获取所有条目
+          const entries = await zipReader.getEntries()
+
+          // 转换为我们需要的格式
+          const formattedEntries = entries.map((entry, index) => ({
+            filename: entry.filename,
+            compressedSize: entry.compressedSize,
+            uncompressedSize: entry.uncompressedSize,
+            localHeaderOffset: entry.offset || index * 1000, // zip.js可能没有提供offset
+            compressionMethod: entry.compressionMethod || 8,
+            crc32: entry.crc32 || 0,
+            isDirectory: entry.directory || false,
+          }))
+
+          const centralDir = {
+            entries: formattedEntries,
+            totalEntries: formattedEntries.length,
+            centralDirOffset: 0,
+            centralDirSize: 0,
+          }
+
+          sendMessageToA('centralDirectoryReceived', centralDir)
+          status = '中央目录已发送'
+        } catch (error) {
+          sendMessageToA('error', `获取中央目录失败: ${error.message}`)
+          status = '获取失败'
+        }
+        updateDisplay()
+      }
+
+      // 提取文件到OPFS
+      const handleExtractFiles = async (entries) => {
+        status = '提取文件到OPFS...'
+        updateDisplay()
+
+        try {
+          // 确保ZIP Reader已初始化
+          if (!zipReader) {
+            const success = await initZipReader()
+            if (!success) {
+              throw new Error('无法初始化ZIP Reader')
+            }
+          }
+
+          // 获取OPFS根目录
+          const opfsRoot = await navigator.storage.getDirectory()
+
+          // 创建目录用于存储提取的文件
+          const extractDir = await opfsRoot.getDirectoryHandle(
+            'extracted-files',
+            { create: true }
+          )
+
+          // 按顺序提取每个文件
+          for (const entry of entries) {
+            if (!entry.isDirectory) {
+              try {
+                status = `提取: ${entry.filename}`
+                updateDisplay()
+
+                // 获取ZIP中的条目
+                const zipEntries = await zipReader.getEntries()
+                const zipEntry = zipEntries.find(
+                  (e) => e.filename === entry.filename
+                )
+
+                if (zipEntry) {
+                  // 提取文件数据
+                  const fileData = await zipEntry.getData(new zip.BlobWriter())
+
+                  // 创建文件路径
+                  const pathParts = entry.filename.split('/')
+                  let currentDir = extractDir
+
+                  // 创建必要的目录
+                  for (let i = 0; i < pathParts.length - 1; i++) {
+                    currentDir = await currentDir.getDirectoryHandle(
+                      pathParts[i],
+                      { create: true }
+                    )
+                  }
+
+                  // 写入文件
+                  const fileName = pathParts[pathParts.length - 1]
+                  const fileHandle = await currentDir.getFileHandle(fileName, {
+                    create: true,
+                  })
+                  const writable = await fileHandle.createWritable()
+                  await writable.write(fileData)
+                  await writable.close()
+
+                  // 通知A页面文件已写入
+                  sendMessageToA('fileWritten', {
+                    filename: entry.filename,
+                    size: fileData.size,
+                    path: entry.filename,
+                  })
+                }
+              } catch (error) {
+                sendMessageToA(
+                  'error',
+                  `提取文件失败 ${entry.filename}: ${error.message}`
+                )
+              }
+            }
+          }
+
+          status = '所有文件提取完成'
+        } catch (error) {
+          sendMessageToA('error', `OPFS操作失败: ${error.message}`)
+          status = '提取失败'
+        }
+        updateDisplay()
+      }
+
+      // 读取文件范围数据
+      const handleReadFileRange = async (request) => {
+        status = `读取文件: ${request.filename}`
+        updateDisplay()
+
+        try {
+          // 从OPFS读取文件
+          const opfsRoot = await navigator.storage.getDirectory()
+          const extractDir = await opfsRoot.getDirectoryHandle(
+            'extracted-files'
+          )
+
+          // 解析文件路径
+          const pathParts = request.filename.split('/')
+          let currentDir = extractDir
+
+          // 导航到文件目录
+          for (let i = 0; i < pathParts.length - 1; i++) {
+            currentDir = await currentDir.getDirectoryHandle(pathParts[i])
+          }
+
+          // 获取文件
+          const fileName = pathParts[pathParts.length - 1]
+          const fileHandle = await currentDir.getFileHandle(fileName)
+          const file = await fileHandle.getFile()
+
+          // 读取文件内容
+          const arrayBuffer = await file.arrayBuffer()
+          const fileSize = arrayBuffer.byteLength
+
+          let start = 0
+          let end = fileSize
+
+          if (request.type === 'first-half') {
+            end = Math.floor(fileSize / 2)
+          } else if (request.type === 'second-half') {
+            start = Math.floor(fileSize / 2)
+          }
+
+          // 读取指定范围
+          const rangeData = arrayBuffer.slice(start, end)
+
+          // 发送数据到A页面
+          sendMessageToA('fileRangeRead', {
+            filename: request.filename,
+            data: rangeData,
+            range: { start, end },
+            fullSize: fileSize,
+          })
+
+          status = '文件读取完成'
+        } catch (error) {
+          sendMessageToA('error', `读取文件失败: ${error.message}`)
+          status = '读取失败'
+        }
+        updateDisplay()
+      }
+
+      // 监听来自A页面的消息
+      window.addEventListener('message', async (event) => {
+        const message = event.data
+
+        switch (message.type) {
+          case 'init':
+            isConnected = true
+            updateDisplay()
+            break
+
+          case 'getCentralDirectory':
+            await handleGetCentralDirectory()
+            break
+
+          case 'extractFiles':
+            if (message.data?.entries) {
+              await handleExtractFiles(message.data.entries)
+            }
+            break
+
+          case 'readFileRange':
+            if (message.data) {
+              await handleReadFileRange(message.data)
+            }
+            break
+        }
+      })
+
+      // 清理资源
+      window.addEventListener('beforeunload', async () => {
+        if (zipReader) {
+          await zipReader.close()
+        }
+      })
+      document
+        .getElementById('clearOpfs')
+        .addEventListener('click', async () => {
+          const root = await navigator.storage.getDirectory()
+          const extractDir = await root.getDirectoryHandle(
+            'extracted-files'
+          )
+          const extractDir1 = await root.getFileHandle('config.json')
+          console.log(extractDir1, 'extractDir')
+
+          //   // 列举并删除所有 entry
+          //   for await (const [name, handle] of root.entries()) {
+          //     await root.removeEntry(name, { recursive: true })
+          //   }
+        })
+      // 初始化
+      document.addEventListener('DOMContentLoaded', () => {
+        updateDisplay()
+        checkSupport()
+      })
+    </script>
+
+    <style>
+      body {
+        margin: 0;
+        padding: 16px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+          sans-serif;
+        background-color: #f9fafb;
+        font-size: 14px;
+      }
+
+      .card {
+        background: white;
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 16px;
+        margin-bottom: 16px;
+      }
+
+      .card-title {
+        font-size: 16px;
+        font-weight: 600;
+        margin-bottom: 8px;
+      }
+
+      .card-description {
+        color: #6b7280;
+        margin-bottom: 12px;
+      }
+
+      .status-connected {
+        color: #059669;
+        font-weight: 500;
+      }
+
+      .status-waiting {
+        color: #6b7280;
+        font-weight: 500;
+      }
+    </style>
+  </body>
+</html>
